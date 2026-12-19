@@ -1,6 +1,6 @@
 from datetime import timedelta
 import re
-from datetime import timedelta
+from app.service_names import validate_service_name
 from app.observability.summary import InvestigationSummaryBuilder
 from app.observability.local import LocalObservabilityProvider
 from app.observability.analyzer import MetricAnalyzer
@@ -9,7 +9,7 @@ from app.observability.evidence import EvidenceCollector
 from app.observability.time_utils import parse_timestamp
 from app.observability.rca import RCAEngine
 from app.rag.retriever import search_runbook
-from app.observability.report_only import build_report_only_investigation
+from app.observability.report_only import build_report_only_investigation, _reported_service
 from app.observability.report import IncidentReportBuilder
 
 
@@ -155,6 +155,7 @@ class IncidentInvestigator:
         observability evidence.
         """
 
+        service = validate_service_name(service)
         print(
             f"\n[INVESTIGATOR] Starting investigation "
             f"for service={service}"
@@ -163,9 +164,13 @@ class IncidentInvestigator:
         # 1. Preserve uploaded report context without treating it as verified.
         reported_incident_context = None
 
+        original_context = incident_report
+        mismatch = bool(incident_report and _reported_service(incident_report, service).casefold() != service.casefold())
+        if mismatch:
+            incident_report = None
         if incident_report and incident_report.strip():
             reported_incident_context = {
-                "source": "user_uploaded_report",
+                "source": "user_provided_context",
                 "content": incident_report[:10000],
                 "verified": False,
             }
@@ -240,6 +245,25 @@ class IncidentInvestigator:
             service=service
         )
 
+        # Local provider absence messages are not actual logs or deployments.
+        if isinstance(metrics, dict) and metrics.get("error"):
+            metrics = {"service": service, "metrics": []}
+        if isinstance(baseline_metrics, dict) and baseline_metrics.get("error"):
+            baseline_metrics = {"service": service, "metrics": []}
+        logs = [line for line in logs if not line.startswith("No logs available for service:")]
+        if deployment and deployment.get("error"):
+            deployment = None
+
+        has_metrics = bool(metrics.get("metrics")) or bool(metric_analysis.get("metrics"))
+        if not has_metrics and not logs and not deployment:
+            # No independently collected evidence in this time window.
+            return build_report_only_investigation(
+                service=service,
+                incident_report=original_context or "",
+                start_time=start_time,
+                end_time=end_time,
+            )
+
         # 8. Build an incident timeline from collected evidence.
         timeline_builder = IncidentTimeline()
 
@@ -271,10 +295,18 @@ class IncidentInvestigator:
             evidence_collector.add_deployment_evidence(deployment)
 
         # 10. Document missing evidence explicitly.
+        if not has_metrics:
+            evidence_collector.add_missing_evidence(description="Independent metric observations are unavailable in the requested window.")
+        if not logs:
+            evidence_collector.add_missing_evidence(description="Independent log events are unavailable in the requested window.")
+        if not deployment:
+            evidence_collector.add_missing_evidence(description="Deployment records are unavailable for this service.")
+        if mismatch:
+            evidence_collector.add_missing_evidence(description="The supplied report names another service; its claims were excluded.")
         evidence_collector.add_missing_evidence(
             description=(
                 "Database EXPLAIN ANALYZE execution plan "
-                "for the affected payment_lookup query "
+                "for the affected database query "
                 "is unavailable."
             )
         )

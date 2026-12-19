@@ -2,6 +2,7 @@ import json
 from datetime import datetime
 from pathlib import Path
 
+from app.service_names import validate_service_name
 from app.observability.base import ObservabilityProvider
 from app.observability.time_utils import parse_timestamp
 
@@ -50,6 +51,7 @@ class LocalObservabilityProvider(ObservabilityProvider):
             f")"
         )
 
+        service = validate_service_name(service)
         metrics_file = self.METRICS_DIR / f"{service}.json"
 
         if not metrics_file.exists():
@@ -72,6 +74,9 @@ class LocalObservabilityProvider(ObservabilityProvider):
                     f"Invalid metrics data for service: {service}"
                 )
             }
+
+        if data.get("service", service) != service:
+            return {"error": f"Metrics fixture does not match requested service: {service}"}
 
         # Support the old single-snapshot format.
         if "metrics" not in data:
@@ -144,6 +149,7 @@ class LocalObservabilityProvider(ObservabilityProvider):
             f")"
         )
 
+        service = validate_service_name(service)
         log_file = self.LOGS_DIR / f"{service}.log"
 
         if not log_file.exists():
@@ -215,6 +221,7 @@ class LocalObservabilityProvider(ObservabilityProvider):
             f")"
         )
 
+        service = validate_service_name(service)
         deployment_file = (
             self.DEPLOYMENTS_DIR / f"{service}.json"
         )

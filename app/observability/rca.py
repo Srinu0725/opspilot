@@ -88,7 +88,7 @@ class RCAEngine:
             for log in logs
             if (
                 "database" in log.lower()
-                or "payment_lookup" in log.lower()
+                or "slow query" in log.lower()
             )
         ]
 
@@ -120,7 +120,6 @@ class RCAEngine:
 
                 if (
                     "query" in change_text
-                    or "payment" in change_text
                     or "database" in change_text
                 ):
                     deployment_query_change = True
@@ -148,9 +147,9 @@ class RCAEngine:
                     "support": [
                         "Database latency is anomalous.",
                         "Application logs show repeated slow "
-                        "payment_lookup queries.",
+                        "database queries.",
                         "The recent deployment changed the "
-                        "payment lookup query.",
+                        "database/query behavior.",
                     ],
                     "confidence": "medium",
                 }
@@ -228,7 +227,7 @@ class RCAEngine:
 
         recommendations = [
             (
-                "Compare the affected payment_lookup query "
+                "Compare the affected database query "
                 "execution plan between the current and previous "
                 "deployment."
             ),
@@ -276,7 +275,7 @@ class RCAEngine:
             if any(keyword in report_text for keyword in keywords):
                 reported_signals.append({
                     "signal": signal,
-                    "source": "user_uploaded_report",
+                    "source": "user_provided_context",
                     "verified": False,
                 })
 
@@ -335,7 +334,7 @@ class RCAEngine:
             "runbook_guidance": runbook_guidance,
             "reported_incident_context": (
                 {
-                    "source": "user_uploaded_report",
+                    "source": "user_provided_context",
                     "content": reported_incident_text,
                 }
                 if reported_incident_text

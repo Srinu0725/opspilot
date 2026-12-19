@@ -1,554 +1,90 @@
-
-import { useState } from "react";
-import { callMcpTool, chatWithOpsPilot } from "./api";
+import { useEffect, useRef, useState } from "react";
+import { ArrowUp, X, Maximize2, Minimize2, MessageCircle, Sparkles, Square, RotateCcw, Database, BookOpen, Activity, ChevronDown } from "lucide-react";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
+import { callMcpTool, chatWithOpsPilot, getServiceMetrics, searchRunbooks } from "./api";
+import { contextFor, normalizeIncident, number, parseToolOutput } from "./incidentData";
 import "./ChatAssistant.css";
 
-const suggestions = [
-  {
-    title: "Investigate an incident",
-    prompt: "Investigate why the payment API is slow",
-    icon: "⌕",
-  },
-  {
-    title: "Inspect service metrics",
-    prompt: "Show the latest payment API metrics",
-    icon: "↗",
-  },
-  {
-    title: "Search runbooks",
-    prompt: "Find runbook guidance for database latency",
-    icon: "≡",
-  },
-];
-
-function parseToolResponse(response) {
-  if (response?.structured_content) {
-    const data = response.structured_content;
-    return data.result ?? data;
-  }
-
-  const items = (response?.content ?? [])
-    .filter((item) => item.type === "text" && item.text)
-    .map((item) => {
-      try {
-        return JSON.parse(item.text);
-      } catch {
-        return item.text;
-      }
-    });
-
-  if (items.length === 1) return items[0];
-  return items;
+function summary(data) {
+  if (!data) return "No incident is selected. Start an investigation on the dashboard or use **Investigate service** below.";
+  const hypothesis = data.hypotheses[0];
+  const provenance = data.reportOnly?"Reported context only (unverified). ":"";
+  const anomalies = data.metrics.filter(m=>m.anomaly).map(m=>`- **${m.title}:** ${number(m.current,m.unit)} (baseline ${number(m.baseline,m.unit)})`).join("\n");
+  return `### ${data.service} · Investigation summary\n${provenance+data.description}\n\n${anomalies || "No independently confirmed metric anomalies were returned."}\n\n**${data.reportOnly?"Reported signals":"Likely cause"}:** ${hypothesis?.hypothesis ?? "No supported hypothesis yet."}\n\n${hypothesis?.confidence?.score!=null?`**Evidence score:** ${hypothesis.confidence.score.toFixed(2)} (heuristic, not probability).\n\n`:""}**Next steps**\n${data.recommendations.map(s=>"- "+s).join("\n") || "- Collect additional evidence before drawing conclusions."}`;
 }
-
-function compactContext(result) {
-  if (!result) return {};
-
-  const data = result.data;
-  if (result.tool !== "investigate_service") {
-    return { last_tool: result.tool, result: data };
-  }
-
-  const summary = data?.investigation_summary ?? {};
-  const rca = data?.rca_analysis ?? {};
-
-  return {
-    service: data?.service,
-    hypothesis: rca.hypotheses?.[0] ?? null,
-    anomalies: summary.observed_anomalies ?? [],
-    key_logs: summary.key_logs ?? [],
-    deployment: summary.deployment_correlation ?? data?.deployment ?? null,
-    missing_evidence: rca.missing_evidence ?? summary.missing_evidence ?? [],
-    runbook_guidance: rca.runbook_guidance ?? [],
-  };
-}
-
-function InvestigationCard({ result }) {
-  const data = result.data;
-
-  if (result.tool !== "investigate_service") {
-    return (
-      <details className="op-raw-result">
-        <summary>View tool results</summary>
-        <pre>{JSON.stringify(data, null, 2)}</pre>
-      </details>
-    );
-  }
-
-  const summary = data?.investigation_summary ?? {};
-  const rca = data?.rca_analysis ?? {};
-  const hypothesis = rca.hypotheses?.[0];
-  const confidence = hypothesis?.confidence;
-  const anomalies = summary.observed_anomalies ?? [];
-  const support = hypothesis?.support ?? [];
-  const missing =
-    rca.missing_evidence ??
-    summary.missing_evidence ??
-    confidence?.limitations ??
-    [];
-  const timeline = data?.timeline ?? [];
-  const logs = data?.logs ?? [];
-  const deployment = data?.deployment;
-  const runbooks = data?.runbook_context ?? [];
-
-  const events = [
-    ...timeline.map((event, index) => ({
-      id: `timeline-${index}`,
-      time: event.timestamp,
-      title: event.description ?? event.observation ?? event.event_type ?? "Investigation event",
-      source: event.source,
-    })),
-    ...logs.slice(0, 5).map((log, index) => ({
-      id: `log-${index}`,
-      time: log.timestamp,
-      title: log.message ?? log.content ?? log.observation ?? "Log evidence",
-      source: log.source,
-    })),
-  ].sort((a, b) => {
-    if (!a.time) return 1;
-    if (!b.time) return -1;
-    return new Date(a.time) - new Date(b.time);
-  });
-
-  const guidance = runbooks.flatMap((context) =>
-    Array.isArray(context?.results) ? context.results : [context]
-  );
-
-  const confidenceScore =
-    typeof confidence === "number" ? confidence : confidence?.score;
-
-  return (
-    <div className="op-investigation">
-      <div className="op-result-heading">
-        <span className="op-status-dot" />
-        <span>Investigation complete</span>
-        <span className="op-confidence">
-          {confidence?.level ?? "Unrated"} confidence
-          {typeof confidenceScore === "number" &&
-            ` · ${Math.round(
-              confidenceScore <= 1
-                ? confidenceScore * 100
-                : confidenceScore
-            )}%`}
-        </span>
-      </div>
-
-      <section className="op-cause">
-        <div className="op-section-label">LIKELY ROOT CAUSE</div>
-        <h3>
-          {hypothesis?.hypothesis ??
-            "No root-cause hypothesis was returned."}
-        </h3>
-        <p>
-          This is a hypothesis based on available evidence, not a confirmed
-          root cause.
-        </p>
-      </section>
-
-      <section className="op-result-section">
-        <div className="op-section-title">
-          <span>Supporting evidence</span>
-        </div>
-        {support.length > 0 ? (
-          <ul>
-            {support.map((item, index) => (
-              <li key={index}>
-                {typeof item === "string"
-                  ? item
-                  : item.description ?? item.observation ?? JSON.stringify(item)}
-              </li>
-            ))}
-          </ul>
-        ) : (
-          <p className="op-muted">No supporting evidence was returned.</p>
-        )}
-      </section>
-
-      <section className="op-result-section">
-        <div className="op-section-title">
-          <span>Detected anomalies</span>
-          <span className="op-count">{anomalies.length}</span>
-        </div>
-        {anomalies.length > 0 ? (
-          <div className="op-anomaly-grid">
-            {anomalies.map((item, index) => (
-              <div className="op-anomaly" key={`${item.metric}-${index}`}>
-                <span>{item.metric?.replaceAll("_", " ")}</span>
-                <strong>
-                  {item.current}
-                  {item.metric?.includes("percent") ? "%" : ""}
-                </strong>
-                <small>
-                  Baseline: {item.baseline}
-                  {item.change_percent != null &&
-                    ` · Change: ${item.change_percent}%`}
-                </small>
-              </div>
-            ))}
-          </div>
-        ) : (
-          <p className="op-muted">
-            See the evidence and root-cause analysis for metric findings.
-          </p>
-        )}
-      </section>
-
-      {deployment && (
-        <section className="op-result-section">
-          <div className="op-section-title">Deployment correlation</div>
-          <pre>{JSON.stringify(deployment, null, 2)}</pre>
-        </section>
-      )}
-
-      <section className="op-result-section">
-        <div className="op-section-title">
-          <span>Investigation timeline</span>
-          <span className="op-count">{events.length}</span>
-        </div>
-        {events.length > 0 ? (
-          <ol className="op-recommendations">
-            {events.map((event) => (
-              <li key={event.id}>
-                <span className="op-step-number">
-                  {event.time
-                    ? new Date(event.time).toLocaleTimeString()
-                    : "Event"}
-                </span>
-                <span>
-                  {event.title}
-                  {event.source && <small> · {event.source}</small>}
-                </span>
-              </li>
-            ))}
-          </ol>
-        ) : (
-          <p className="op-muted">
-            No timestamped timeline events were returned.
-          </p>
-        )}
-      </section>
-
-      {missing.length > 0 && (
-        <section className="op-missing">
-          <strong>Evidence still needed</strong>
-          <ul>
-            {missing.map((item, index) => (
-              <li key={index}>
-                {typeof item === "string"
-                  ? item
-                  : item.description ?? item.observation ?? JSON.stringify(item)}
-              </li>
-            ))}
-          </ul>
-        </section>
-      )}
-
-      {guidance.length > 0 && (
-        <details className="op-raw-result">
-          <summary>View retrieved runbook context</summary>
-          {guidance.slice(0, 5).map((item, index) => (
-            <div key={index}>
-              <strong>
-                {item.document?.section ?? item.section ?? "Runbook evidence"}
-              </strong>
-              <p>
-                {item.document?.content ?? item.content ?? item.text ?? ""}
-              </p>
-            </div>
-          ))}
-        </details>
-      )}
-
-      <details className="op-raw-result">
-        <summary>Inspect raw investigation data</summary>
-        <pre>{JSON.stringify(data, null, 2)}</pre>
-      </details>
-    </div>
-  );
-}
-
-export default function ChatAssistant() {
-  const [service, setService] = useState("payment-api");
-  const [prompt, setPrompt] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const [messages, setMessages] = useState([
-    {
-      role: "assistant",
-      text: "Hello, I'm OpsPilot. I can investigate incidents, examine service metrics, and search your runbooks. What would you like me to look into?",
-    },
-  ]);
-
-  const lastInvestigation = [...messages]
-  .reverse()
-  .find(
-    (message) =>
-      message.role === "assistant" &&
-      message.result?.tool === "investigate_service" &&
-      message.result?.data
-  )?.result?.data;
-
-  async function sendMessage(value = prompt) {
-    const question = value.trim();
-    if (!question || busy) return;
-
-    const previousMessages = messages;
-    const history = previousMessages.slice(-10).map(({ role, text }) => ({
-      role,
-      text,
-    }));
-
-    setMessages((previous) => [
-      ...previous,
-      { role: "user", text: question },
-    ]);
-    setPrompt("");
-    setError("");
-    setBusy(true);
-
-    const lower = question.toLowerCase();
-    const followUp =
-      /^(why|how|what does|explain|could|should|which|tell me more|what about|is it|can you explain)/i.test(
-        question
-      );
-
-    let tool = null;
-    let args = { service };
-
-    if (
-      !followUp &&
-      (lower.includes("runbook") ||
-        lower.includes("guidance") ||
-        lower.includes("troubleshooting"))
-    ) {
-      tool = "find_runbook_guidance";
-      args = { service, query: question, top_k: 3 };
-    } else if (
-      !followUp &&
-      (lower.includes("metrics") ||
-        lower.includes("p95") ||
-        lower.includes("p99") ||
-        lower.includes("cpu") ||
-        lower.includes("error rate"))
-    ) {
-      tool = "get_metrics";
-    } else if (
-      !followUp &&
-      (lower.includes("investigate") ||
-        lower.includes("incident") ||
-        lower.includes("root cause") ||
-        lower.includes("latency") ||
-        lower.includes("slow"))
-    ) {
-      tool = "investigate_service";
+export default function ChatAssistant({ data, telemetry, service, open, setOpen }) {
+  const [expanded,setExpanded] = useState(false),[messages,setMessages] = useState([]),[prompt,setPrompt] = useState(""),[busy,setBusy] = useState(false),[elapsed,setElapsed] = useState(0),[error,setError] = useState(""),[lastQuestion,setLastQuestion] = useState(""),[lastTool,setLastTool]=useState(null),[toolContext,setToolContext]=useState(null);
+  const ctrl = useRef(null),scrollRef=useRef(null),inputRef=useRef(null),timerRef=useRef(null);
+  useEffect(()=>{if(open){scrollRef.current?.scrollTo({top:scrollRef.current.scrollHeight,behavior:"instant"});inputRef.current?.focus()}},[open]);
+  useEffect(()=>{if(open)scrollRef.current?.scrollTo({top:scrollRef.current.scrollHeight,behavior:"instant"})},[messages,busy,open]);
+  useEffect(()=>()=>{ctrl.current?.abort();clearInterval(timerRef.current)},[]);
+  function add(text,role="assistant"){setMessages(old=>[...old,{role,text}])}
+  function close(){setOpen(false);setExpanded(false)}
+  async function send(question=prompt, forcedTool=null, retry=false){
+    question=question.trim();
+    if(!question||busy)return;
+    const history=messages.slice(-10).map(m=>({role:m.role,text:m.text}));
+    if(!retry)add(question,"user");
+    setPrompt("");setError("");setLastQuestion(question);setLastTool(forcedTool);
+    const lower=question.toLowerCase();
+    if(!forcedTool&&/^(hi|hello|hey|what can you do\??|what do you do\??)$/i.test(question)){
+      add("I can investigate service degradation using metrics, logs, deployment events and runbooks; summarize the current incident; and identify the evidence still needed to validate root cause. Choose a quick action or ask a follow-up.");return;
     }
-
-    try {
-      if (tool) {
-        const response = await callMcpTool(tool, args);
-
-        if (response.is_error) {
-          throw new Error(
-            response.content?.map((item) => item.text).join("\n") ||
-              "The MCP tool reported an error."
-          );
+    if(!forcedTool&&/(summari[sz]e|summary|issues you found|what did you find)/i.test(lower)){
+      add(summary(data??toolContext?.data));return;
+    }
+    const current=data??(toolContext?.service===service?toolContext.data:null);
+    if(!forcedTool&&current&&/^(what (additional )?evidence (is (still )?missing|do (we|i) need)|show (missing|additional) evidence)\??$/i.test(question)){
+      add("### Evidence still needed\n"+(current.missing.map(s=>"- "+s).join("\n")||"No additional evidence gaps were returned. The hypothesis still needs verification."));return;
+    }
+    if(!forcedTool&&current&&/^(what (are the )?next steps|what should (i|we) do next|show recommendations)\??$/i.test(question)){
+      add("### Recommended next steps\n"+(current.recommendations.map(s=>"- "+s).join("\n")||"- Collect additional evidence."));return;
+    }
+    let tool=forcedTool;
+    if(!tool&&/^(investigate|run an investigation|analyze incident)/i.test(lower))tool="investigate_service";
+    if(!tool&&/^(show|inspect|get|retrieve).*(metrics)/i.test(lower))tool="get_metrics";
+    if(!tool&&/^(find|search).*(runbook|guidance)/i.test(lower))tool="find_runbook_guidance";
+    const controller=new AbortController();ctrl.current=controller;setBusy(true);setElapsed(0);const started=Date.now();timerRef.current=setInterval(()=>setElapsed(Math.floor((Date.now()-started)/1000)),1000);
+    try{
+      if(tool){
+        const args=tool==="find_runbook_guidance"?{service,query:question,top_k:3}:{service};
+        const result=tool==="get_metrics"?await getServiceMetrics(service,controller.signal):tool==="find_runbook_guidance"?await searchRunbooks(service,question,controller.signal):parseToolOutput(await callMcpTool(tool,args,controller.signal));
+        if(tool==="investigate_service"){
+          const incident=normalizeIncident(result,telemetry,{service});
+          setToolContext({data:incident,service});add(summary(incident));
+        }else if(tool==="get_metrics"){
+          const last=result?.metrics?.at(-1);
+          add(last?`### Latest metrics · ${service}\n\n- **API p95:** ${number(last.p95_ms,"ms")}\n- **API p99:** ${number(last.p99_ms,"ms")}\n- **Database:** ${number(last.database_latency_ms,"ms")}\n- **CPU:** ${number(last.cpu_percent,"%")}\n- **Memory:** ${number(last.memory_percent,"%")}\n- **Error rate:** ${number(last.error_rate_percent,"%")}\n\nSource: local demo telemetry.`:"No metrics returned by the tool.");
+        }else{
+          const arr=Array.isArray(result)?result:(result?.results??[]);
+          add(arr.length?arr.map(item=>{const d=item.document??item;return `**${d.section??"Runbook"}**\n\n${d.content??String(item)}\n\n_Source: ${d.source??"runbook"}_`}).join("\n\n---\n\n"):"No relevant runbook sections returned.");
         }
-
-        const data = parseToolResponse(response);
-        const result = { tool, data };
-
-        setMessages((previous) => [
-          ...previous,
-          {
-            role: "assistant",
-            text: `I've completed ${tool.replaceAll("_", " ")} for ${service}. Here's what I found.`,
-            result,
-          },
-        ]);
-      } else {
-        const context = lastInvestigation
-  ? {
-      service: lastInvestigation.service,
-      hypothesis:
-        lastInvestigation.rca_analysis?.hypotheses?.[0] ?? null,
-      anomalies:
-        lastInvestigation.investigation_summary?.observed_anomalies ?? [],
-      key_logs: lastInvestigation.logs ?? [],
-      deployment: lastInvestigation.deployment ?? null,
-      missing_evidence:
-        lastInvestigation.rca_analysis?.hypotheses?.[0]?.confidence
-          ?.limitations ?? [],
-      runbook_guidance:
-        lastInvestigation.rca_analysis?.runbook_guidance ?? [],
-    }
-  : {};
-
-        const response = await chatWithOpsPilot(question, history, {
-        service,
-        previous_investigation: context ?? null,
-        evidence_source: "MCP investigation results; verify whether telemetry is simulated or live.",
-        });
-
-        setMessages((previous) => [
-          ...previous,
-          {
-            role: "assistant",
-            text: response.answer,
-          },
-        ]);
+      }else{
+        const active=data??(toolContext?.service===service?toolContext.data:null);
+        const result=await chatWithOpsPilot(question,history,{...contextFor(active),service},controller.signal);
+        add(result.answer??"No response text returned.");
       }
-    } catch (err) {
-      setError(err.message || "Something went wrong.");
-    } finally {
-      setBusy(false);
-    }
+    }catch(err){
+      if(err.name==="AbortError")add("Request stopped. You can retry or continue using the available evidence.");
+      else setError(err.message||"The assistant request failed.");
+    }finally{clearInterval(timerRef.current);setBusy(false);ctrl.current=null}
   }
-
-  return (
-    <main className="op-page">
-      <div className="op-shell">
-        <header className="op-header">
-          <div className="op-brand">
-            <div className="op-brand-mark">O</div>
-            <div>
-              <h1>OpsPilot</h1>
-              <p>AI incident response assistant</p>
-            </div>
-          </div>
-          <div className="op-header-right">
-            <span className="op-online">
-              <span className="op-status-dot" /> MCP connected
-            </span>
-            <label className="op-service">
-              <span>Service</span>
-              <input
-                value={service}
-                onChange={(event) => setService(event.target.value)}
-                aria-label="Service name"
-                disabled={busy}
-              />
-            </label>
-          </div>
-        </header>
-
-        <section className="op-workspace">
-          <div className="op-welcome">
-            <div className="op-eyebrow">INCIDENT INTELLIGENCE</div>
-            <h2>What can I help you investigate?</h2>
-            <p>
-              Ask a question, inspect observability data, or get troubleshooting
-              guidance from your runbooks.
-            </p>
-          </div>
-
-          <div className="op-suggestions">
-            {suggestions.map((item) => (
-              <button
-                className="op-suggestion"
-                key={item.title}
-                onClick={() => sendMessage(item.prompt)}
-                disabled={busy}
-                type="button"
-              >
-                <span className="op-suggestion-icon">{item.icon}</span>
-                <span className="op-suggestion-copy">
-                  <strong>{item.title}</strong>
-                  <small>{item.prompt}</small>
-                </span>
-                <span className="op-suggestion-arrow">↗</span>
-              </button>
-            ))}
-          </div>
-
-          <div className="op-chat-label">
-            <span>CONVERSATION</span>
-            <button
-              type="button"
-              onClick={() =>
-                setMessages([
-                  {
-                    role: "assistant",
-                    text: "Conversation cleared. What would you like to investigate?",
-                  },
-                ])
-              }
-              disabled={busy}
-            >
-              Clear chat
-            </button>
-          </div>
-
-          <section className="op-messages" aria-live="polite">
-            {messages.map((message, index) => (
-              <article
-                key={index}
-                className={`op-message op-message-${message.role}`}
-              >
-                <div className="op-avatar">
-                  {message.role === "user" ? "Y" : "O"}
-                </div>
-                <div className="op-message-body">
-                  <div className="op-message-meta">
-                    <strong>
-                      {message.role === "user" ? "You" : "OpsPilot"}
-                    </strong>
-                    {message.result && <span>Tool result</span>}
-                  </div>
-                  <p className="op-message-text">{message.text}</p>
-                  {message.result && (
-                    <InvestigationCard result={message.result} />
-                  )}
-                </div>
-              </article>
-            ))}
-
-            {busy && (
-              <div className="op-typing">
-                <span className="op-typing-dots">
-                  <i />
-                  <i />
-                  <i />
-                </span>
-                <span>OpsPilot is working on your request…</span>
-              </div>
-            )}
-
-            {error && (
-              <div className="op-error" role="alert">
-                <strong>Request failed</strong>
-                <p>{error}</p>
-                <button type="button" onClick={() => setError("")}>
-                  Dismiss
-                </button>
-              </div>
-            )}
-          </section>
-
-          <form
-            className="op-composer"
-            onSubmit={(event) => {
-              event.preventDefault();
-              sendMessage();
-            }}
-          >
-            <input
-              value={prompt}
-              onChange={(event) => setPrompt(event.target.value)}
-              placeholder="Ask a follow-up or investigate another issue…"
-              aria-label="Message OpsPilot"
-              disabled={busy}
-            />
-            <button type="submit" disabled={busy || !prompt.trim()}>
-              <span>{busy ? "Working…" : "Send"}</span>
-              <span aria-hidden="true">↑</span>
-            </button>
-          </form>
-          <p className="op-footnote">
-            OpsPilot uses MCP tools and available evidence. Root-cause
-            conclusions should be verified before taking production action.
-          </p>
-        </section>
+  const active=data??(toolContext?.service===service?toolContext.data:null);
+  return <>
+    {open&&<section className={`assistant-panel ${expanded?"expanded":""}`} aria-label="OpsPilot assistant">
+      <header className="assistant-header"><div className="assistant-avatar"><Sparkles size={22}/></div><div><h2>OpsPilot Assistant</h2><p>{data?service+" · "+(data.id?.slice(0,8)??"incident"):service+" · No incident selected"}</p></div><div className="assistant-actions"><button className="icon-button" onClick={()=>setExpanded(v=>!v)} title={expanded?"Restore size":"Expand"} aria-label={expanded?"Restore size":"Expand assistant"}>{expanded?<Minimize2 size={18}/>:<Maximize2 size={18}/>}</button><button className="icon-button" aria-label="Minimize assistant" onClick={close}><X size={20}/></button></div></header>
+      <div className="assistant-context"><CircleContext active={active}/><button aria-label="Clear conversation" onClick={()=>{ctrl.current?.abort();setMessages([]);setToolContext(null);setError("")}} disabled={busy}><RotateCcw size={14}/> Clear</button></div>
+      <div className="assistant-messages" ref={scrollRef} aria-live="polite">
+        {messages.length===0&&<div className="assistant-welcome"><div className="welcome-symbol"><Sparkles size={30}/></div><h3>How can I help investigate?</h3><p>Ask about the current incident or use an investigation tool.</p><div className="quick-actions"><button onClick={()=>send("Summarize the current incident")}><Activity size={16}/> Summarize incident</button><button onClick={()=>send("Investigate "+service,"investigate_service")}><Activity size={16}/> Investigate service</button><button onClick={()=>send("Show latest metrics","get_metrics")}><Database size={16}/> Inspect metrics</button><button onClick={()=>send("Find runbook guidance for latency","find_runbook_guidance")}><BookOpen size={16}/> Search runbooks</button></div></div>}
+        {messages.map((msg,i)=><div key={i} className={`chat-message ${msg.role}`}>{msg.role==="assistant"&&<div className="message-mark"><Sparkles size={13}/></div>}<div className="chat-bubble markdown"><ReactMarkdown remarkPlugins={[remarkGfm]} components={{a:({href,children})=><a href={href} target="_blank" rel="noreferrer">{children}</a>}}>{msg.text}</ReactMarkdown></div></div>)}
+        {busy&&<div className="assistant-pending" role="status"><span className="spinner"/><div>{lastTool?"Executing investigation tool":"Waiting for assistant response"}<small>{elapsed}s elapsed{elapsed>15?" · You can stop waiting.":""}</small></div></div>}
+        {error&&<div className="assistant-error" role="alert"><p>{error}</p><div><button onClick={()=>send(lastQuestion,lastTool,true)} disabled={busy}>Retry</button>{active&&<button onClick={()=>{add(summary(active));setError("")}}>Use available evidence</button>}</div></div>}
       </div>
-    </main>
-  );
+      <form className="assistant-composer" onSubmit={e=>{e.preventDefault();send()}}><textarea ref={inputRef} value={prompt} onChange={e=>setPrompt(e.target.value)} onKeyDown={e=>{if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();if(!busy)send()}}} placeholder="Ask about your incident…" rows={2} aria-label="Message OpsPilot"/>{busy?<button type="button" className="send-button stop-button" title="Stop waiting" aria-label="Stop request" onClick={()=>ctrl.current?.abort()}><Square size={17}/></button>:<button type="submit" className="send-button" disabled={!prompt.trim()} aria-label="Send message"><ArrowUp size={21}/></button>}</form>
+      <div className="assistant-footer">Read-only guidance · Validate conclusions before acting</div>
+    </section>}
+    <button className="assistant-launcher" aria-expanded={open} aria-label={open?"Minimize OpsPilot assistant":"Open OpsPilot assistant"} title={open?"Minimize assistant":"Ask OpsPilot"} onClick={()=>open?close():setOpen(true)}>{open?<ChevronDown size={25}/>:<MessageCircle size={26}/>}</button>
+  </>;
 }
+function CircleContext({active}){return <span className="assistant-context-text"><span className={`connection-dot ${active?"connected":""}`}/>{active?"Investigation context available":"General assistance"}</span>}

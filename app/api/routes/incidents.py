@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,7 @@ from fastapi import (
 )
 from pydantic import BaseModel, Field
 
+from app.service_names import validate_service_name
 from app.events.models import IncidentEvent
 from app.events.service import event_queue
 from app.incidents.service import incident_store
@@ -87,6 +89,13 @@ ALLOWED_REPORT_EXTENSIONS = {
 # =========================================================
 # Helpers
 # =========================================================
+
+
+def validated_service(value: str) -> str:
+    try:
+        return validate_service_name(value)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 def parse_datetime(
@@ -189,6 +198,7 @@ async def investigate_uploaded_report(
     now = datetime.now(timezone.utc)
 
     try:
+        service = validated_service(service)
         report_text = await read_incident_report(file)
 
         # 1. Persist the initial incident.
@@ -213,9 +223,8 @@ async def investigate_uploaded_report(
         await incident_store.start_investigation(incident_id)
 
         # 3. Run the existing investigation.
-        result = investigate_incident(
-            service=service.strip(),
-            incident_report=report_text,
+        result = await asyncio.to_thread(
+            investigate_incident, service=service, incident_report=report_text,
         )
 
         result["incident_id"] = incident_id
@@ -307,7 +316,7 @@ async def create_incident(
 
     # Create incident event.
     event = IncidentEvent.create(
-        service=request.service,
+        service=validated_service(request.service),
         description=request.description,
         severity=request.severity,
         start_time=request.start_time,

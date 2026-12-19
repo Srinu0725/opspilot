@@ -91,7 +91,7 @@ class ConfidenceCalibrator:
             for log in logs
             if (
                 "database" in log.lower()
-                or "payment_lookup" in log.lower()
+                or "slow query" in log.lower()
             )
         ]
 
@@ -115,7 +115,6 @@ class ConfidenceCalibrator:
                 if (
                     "query" in change_text
                     or "database" in change_text
-                    or "payment" in change_text
                 ):
                     deployment_query_change = True
                     break
@@ -124,7 +123,7 @@ class ConfidenceCalibrator:
             score += 0.15
             reasons.append(
                 "A recent deployment changed the affected "
-                "payment/database query."
+                "database/query behavior."
             )
 
         # --------------------------------------------------

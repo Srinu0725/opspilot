@@ -69,7 +69,8 @@ def _reported_metrics(report: str) -> dict[str, Any]:
                     reported_change = parse_number(cells[3])
 
             else:
-                value = parse_number(line)
+                value_text = re.split(r"[:=]", line, maxsplit=1)
+                value = parse_number(value_text[1]) if len(value_text) == 2 else None
                 if value is None:
                     continue
 
@@ -115,7 +116,7 @@ def _reported_metrics(report: str) -> dict[str, Any]:
                     if key == "memory_percent"
                     else "unknown"
                 ),
-                "source": "user_uploaded_report",
+                "source": "user_provided_context",
                 "verified": False,
             }
 
@@ -154,7 +155,7 @@ def _reported_timeline(report: str) -> list[dict[str, Any]]:
             "timestamp": timestamp,
             "event_type": kind,
             "description": description,
-            "source": "user_uploaded_report",
+            "source": "user_provided_context",
             "verified": False,
         })
 
@@ -168,7 +169,11 @@ def build_report_only_investigation(
     end_time: str | None = None,
 ) -> dict[str, Any]:
     report = incident_report[:10000]
-    service = _reported_service(report, service)
+    # The explicitly selected service is authoritative. Report text is unverified.
+    declared_service = _reported_service(report, service)
+    mismatch = declared_service.casefold() != service.casefold()
+    if mismatch:
+        report = ""
 
     metrics = _reported_metrics(report)
     timeline = _reported_timeline(report)
@@ -204,14 +209,14 @@ def build_report_only_investigation(
                 "The incident may involve: " + ", ".join(signals) + "."
             ),
             "support": [
-                "The uploaded report mentions these symptoms; they have not been independently verified."
+                "The supplied incident description or report mentions these symptoms; they have not been independently verified."
             ],
             "confidence": {
                 "score": 0,
                 "level": "UNVERIFIED",
                 "reasons": [
                     "The report is the source of these clues.",
-                    "No independent telemetry was queried in report-only mode.",
+                    "No independent telemetry was available in the requested window.",
                 ],
                 "limitations": [
                     "The report alone does not establish root cause."
@@ -221,18 +226,20 @@ def build_report_only_investigation(
 
     metric_analysis = {
         "metrics": metrics,
-        "source": "user_uploaded_report",
+        "source": "user_provided_context",
         "verified": False,
     }
 
     missing_evidence = [
-        "Independent metrics, logs, and deployment records were not queried in report-only mode."
+        "No independent metrics, logs, or deployment records were available in the requested window."
     ]
 
+    if mismatch:
+        missing_evidence.append(f"Report names {declared_service}, not the selected service {service}; its claims were excluded.")
     for key in METRIC_ALIASES:
         if key not in metrics:
             missing_evidence.append(
-                f"{key} was not explicitly supplied in the uploaded report."
+                f"{key} was not explicitly supplied in the incident description or report."
             )
 
     runbook_context = []
@@ -249,9 +256,9 @@ def build_report_only_investigation(
 
     summary = {
         "incident": (
-            "Uploaded incident report analyzed; reported symptoms are unverified."
+            "Incident description/report analyzed; reported symptoms are unverified."
             if signals
-            else "Report received. More incident details are needed."
+            else "No independent evidence available. More incident details are needed."
         ),
         "observed_anomalies": observed_anomalies,
         "key_logs": [],
@@ -270,19 +277,22 @@ def build_report_only_investigation(
         "reported_signals": [
             {
                 "signal": signal,
-                "source": "user_uploaded_report",
+                "source": "user_provided_context",
                 "verified": False,
             }
             for signal in signals
         ],
         "reported_incident_context": {
-            "source": "user_uploaded_report",
+            "source": "user_provided_context",
             "content": report,
         },
     }
 
     final_report = {
         "report_version": "1.0",
+        "analysis_mode": "report_only",
+        "reported_metrics": metrics,
+        "reported_incident_context": {"source": "user_provided_context", "content": report, "verified": False},
         "incident": summary["incident"],
         "affected_service": service,
         "investigation_window": {"start": start_time, "end": end_time},
@@ -307,6 +317,7 @@ def build_report_only_investigation(
     }
 
     return {
+        "analysis_mode": "report_only",
         "service": service,
         "investigation_window": {"start": start_time, "end": end_time},
         "baseline_metrics": {},
@@ -319,7 +330,7 @@ def build_report_only_investigation(
         "runbook_context": [],
         "investigation_summary": summary,
         "reported_incident_context": {
-            "source": "user_uploaded_report",
+            "source": "user_provided_context",
             "content": report,
         },
         "rca_analysis": rca,

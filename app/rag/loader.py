@@ -1,4 +1,5 @@
 from pathlib import Path
+from app.service_names import validate_service_name
 
 
 RUNBOOKS_DIR = Path("data/runbooks")
@@ -13,6 +14,7 @@ def load_runbook(service: str) -> str:
     document source.
     """
 
+    service = validate_service_name(service)
     runbook_file = RUNBOOKS_DIR / f"{service}.md"
 
     if not runbook_file.exists():

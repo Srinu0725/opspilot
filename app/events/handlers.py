@@ -1,3 +1,4 @@
+import asyncio
 from typing import Any
 
 from app.incidents.service import incident_store
@@ -32,10 +33,12 @@ async def handle_incident_created(
             "ANALYZING",
         )
 
-        result = investigator.investigate(
+        result = await asyncio.to_thread(
+            investigator.investigate,
             service=service,
             start_time=start_time,
             end_time=end_time,
+            incident_report=event.get("description"),
         )
 
         await incident_store.update_stage(
@@ -58,10 +61,15 @@ async def handle_incident_created(
             "REPORT_GENERATED",
         )
 
-        final_report = result.get(
-            "final_report",
-            result,
-        )
+        # Preserve the public canonical report schema while including the raw
+        # service-scoped metric series needed by the dashboard.
+        final_report = {
+            **result.get("final_report", result),
+            **{key: result[key] for key in (
+                "metrics", "baseline_metrics", "metric_analysis", "logs",
+                "reported_incident_context", "analysis_mode",
+            ) if key in result},
+        }
 
         await incident_store.set_report(
             incident_id,
