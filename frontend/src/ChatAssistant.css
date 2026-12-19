@@ -7,3 +7,11 @@
 .assistant-pending{display:flex;align-items:center;gap:10px;color:#c8b9ef;font-size:12px;margin:10px 0}.assistant-pending small{display:block;margin-top:4px;color:#929eb6;font-size:10px}.assistant-error{border:1px solid #67404f;background:#321f2a;padding:11px;border-radius:10px;color:#eeacc0;font-size:12px;line-height:1.55}.assistant-error div{display:flex;flex-wrap:wrap;gap:7px;margin-top:9px}.assistant-error button{border:1px solid #755268;border-radius:6px;font-size:11px;padding:6px 9px;color:#f0d3e3}
 .assistant-composer{display:flex;gap:10px;align-items:flex-end;margin:8px 14px 7px;padding:10px;border:1px solid #42485e;border-radius:12px;background:#0e121c}.assistant-composer:focus-within{border-color:#aa93ed}.assistant-composer textarea{flex:1;border:0;outline:none!important;color:#e4e9f5;resize:vertical;background:transparent;font-size:13px;line-height:1.5;max-height:120px;min-width:0}.assistant-composer textarea::placeholder{color:#8793ae}.send-button{width:35px;height:35px;display:grid;place-items:center;border-radius:9px;background:#b8a6f7;color:#1c1731;border:1px solid #cdbdfd;flex:none}.stop-button{background:#272c3b;border-color:#596279;color:#e2e5f0}.assistant-footer{font-size:9px;color:#8591aa;text-align:center;line-height:1.4;padding:3px 10px 13px}
 @media(max-width:650px){.assistant-launcher{bottom:17px;right:17px;width:52px;height:52px}.assistant-panel,.assistant-panel.expanded{right:10px;left:10px;bottom:80px;width:auto;height:min(650px,calc(100svh - 96px))}.assistant-panel.expanded{bottom:10px;height:calc(100svh - 20px);z-index:32}.assistant-header{padding:13px}.assistant-messages{padding:13px}}
+
+/* Live assistant text stays readable as Markdown tokens arrive. */
+.stream-text{white-space:pre-wrap;overflow-wrap:anywhere}
+.stream-cursor{display:inline-block;width:5px;height:1em;vertical-align:text-bottom;background:#c0adff;margin-left:3px;animation:stream-blink 1s step-end infinite;border-radius:1px}
+.stream-meta{margin-top:10px;padding-top:8px;border-top:1px solid #ffffff12;color:#929bb3;font-size:10px;line-height:1.5;overflow-wrap:anywhere}
+.stream-meta.incomplete{color:#e4bc89}
+@keyframes stream-blink{50%{opacity:.25}}
+@media(prefers-reduced-motion:reduce){.stream-cursor{animation:none}}

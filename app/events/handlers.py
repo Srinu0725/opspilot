@@ -2,6 +2,7 @@ import asyncio
 from typing import Any
 
 from app.incidents.service import incident_store
+from app.incidents.progress import callback, finish
 from app.observability.investigator import IncidentInvestigator
 
 
@@ -39,6 +40,7 @@ async def handle_incident_created(
             start_time=start_time,
             end_time=end_time,
             incident_report=event.get("description"),
+            progress=callback(incident_id),
         )
 
         await incident_store.update_stage(
@@ -100,3 +102,5 @@ async def handle_incident_created(
             "\n[EVENT HANDLER] "
             f"Investigation failed: {exc}"
         )
+    finally:
+        finish(incident_id)

@@ -20,7 +20,7 @@ export default function LandingPage({ onStart, onDemo }) {
       <p className="hero-description">Investigate metrics, logs and deployments in one place.</p>
       <div className="hero-actions">
         <button className="primary hero-primary" onClick={onStart}>Start investigating <ArrowRight size={22}/></button>
-        <button className="hero-secondary" onClick={onDemo}>Explore demo</button>
+        {onDemo&&<button className="hero-secondary" onClick={onDemo}>Explore demo</button>}
       </div>
     </section>
     {about && <div className="modal-backdrop" onClick={() => setAbout(false)}><section className="modal" role="dialog" aria-modal="true" aria-labelledby="about-title" onClick={e => e.stopPropagation()}><header><h2 id="about-title">About OpsPilot</h2><button className="icon-button" aria-label="Close" onClick={() => setAbout(false)}><X size={20}/></button></header><p>OpsPilot helps engineers investigate incidents using metrics, logs, deployment events and operational runbooks. It provides evidence-backed hypotheses and recommendations, not autonomous production changes.</p><p>This prototype uses local, simulated telemetry.</p><a className="about-link" href="https://github.com/Srinu0725/opspilot" target="_blank" rel="noreferrer"><GitFork size={16}/> View the source repository</a></section></div>}

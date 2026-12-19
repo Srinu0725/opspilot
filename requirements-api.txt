@@ -10,3 +10,4 @@ SQLAlchemy[asyncio]
 alembic
 asyncpg
 aiosqlite==0.22.1
+httpx==0.28.1

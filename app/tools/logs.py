@@ -1,7 +1,7 @@
-from app.observability.local import LocalObservabilityProvider
+from app.observability.live_lab import RoutedObservabilityProvider
 
 
-provider = LocalObservabilityProvider()
+provider = RoutedObservabilityProvider()
 
 
 def search_logs(

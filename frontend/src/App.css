@@ -44,3 +44,34 @@
 .incident-modal{max-height:calc(100dvh - 40px);min-height:0;overscroll-behavior:contain;}
 .incident-modal label .mini{font-weight:400;line-height:1.4;}
 .service-card + .service-card{margin-top:12px;}
+
+/* Evidence-linked agent execution and alternatives */
+.agent-workspace{display:grid;gap:18px}
+.agent-trace-list,.hypothesis-stack{display:grid;gap:0}
+.agent-trace-row{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;padding:14px 0;border-top:1px solid rgba(150,162,190,.13)}
+.agent-trace-row strong{font-size:14px;font-weight:600;line-height:1.5}
+.agent-trace-row p,.agent-review-note{color:#a6afc2;font-size:12px;line-height:1.6;margin:4px 0 0}
+.agent-trace-meta{display:flex;flex-direction:column;align-items:flex-end;gap:5px;min-width:92px}
+.agent-trace-meta small{color:#a6afc2;font-size:11px}
+.agent-hypothesis{padding:14px 0;border-top:1px solid rgba(150,162,190,.13)}
+.agent-hypothesis-title{display:flex;justify-content:space-between;align-items:flex-start;gap:12px}
+.agent-hypothesis h3{font-size:15px;line-height:1.55;margin:0;font-weight:600}
+.agent-hypothesis details{margin-top:10px;font-size:13px;color:#b8c2d8}
+.agent-hypothesis summary{cursor:pointer}
+.agent-hypothesis li{margin:6px 0;overflow-wrap:anywhere}
+.agent-hypothesis code{color:#bda8ff;font-size:11px}
+@media(max-width:600px){.agent-hypothesis-title{flex-direction:column}.agent-trace-row{gap:8px}.agent-trace-meta{min-width:80px}}
+
+.review-panel .review-field{display:grid;gap:6px;font-size:13px;color:#c8d2e7;margin:12px 0}
+.review-field input,.review-field textarea{background:#131826;border:1px solid #3b455c;border-radius:8px;color:#e9eaf0;padding:10px;font:inherit;width:100%;box-sizing:border-box}
+.review-field textarea{min-height:85px;resize:vertical}
+.review-actions{margin-top:18px}.review-form{padding-top:9px}
+.review-panel .heading-actions{flex-wrap:wrap}
+/* Keep the optional third heading action and long trace/review text within mobile layout. */
+.agent-workspace,.agent-workspace>.panel,.agent-trace-row>div:first-child{min-width:0}
+.agent-trace-row strong,.agent-trace-row p{overflow-wrap:anywhere}
+@media(max-width:850px){.heading-actions{flex-wrap:wrap;max-width:100%}}
+@media(max-width:520px){.heading-actions button{flex:1 1 auto;min-width:0;white-space:normal}.tabs{max-width:100%}.review-panel .heading-actions button{min-width:108px}}
+.access-shell{min-height:100vh;display:grid;place-items:center;padding:24px;background:#0d1018;color:#f3f1fa}
+.access-card{width:min(440px,100%);display:grid;gap:20px;padding:30px}
+.access-card h1{font-size:24px;margin:0}

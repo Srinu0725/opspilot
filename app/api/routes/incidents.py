@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from fastapi import (
     APIRouter,
+    Depends, Request,
     File,
     Form,
     HTTPException,
@@ -15,9 +16,14 @@ from fastapi import (
 from pydantic import BaseModel, Field
 
 from app.service_names import validate_service_name
-from app.events.models import IncidentEvent
-from app.events.service import event_queue
+from app.incidents.jobs import enqueue, JobStore
+from app.db.models import IncidentDB, InvestigationJobDB, JobAuditDB
+from app.db.session import get_db
+from app.security.access import actor
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 from app.incidents.service import incident_store
+from app.incidents.progress import snapshot
 from app.tools.investigation import investigate_incident
 # from app.observability.investigator import investigate_incident
 
@@ -46,7 +52,7 @@ class CreateIncidentRequest(BaseModel):
 
     description: str = Field(
         ...,
-        min_length=1,
+        min_length=1, max_length=20000,
         description="Description of the incident.",
     )
 
@@ -291,77 +297,57 @@ async def investigate_uploaded_report(
 # =========================================================
 
 
-@router.post(
-    "",
-    status_code=202,
-)
-async def create_incident(
-    request: CreateIncidentRequest,
-):
-    """
-    Create a new incident and enqueue it for investigation.
+@router.get("")
+async def recent_incidents(session: AsyncSession=Depends(get_db)):
+    """Recent persisted incident summaries, including jobs from other browsers."""
+    rows=(await session.execute(select(IncidentDB).order_by(IncidentDB.created_at.desc()).limit(50))).scalars()
+    return {"incidents":[{"id":i.incident_id,"title":(i.description or "Incident")[:200],"service":i.service,
+                         "status":i.status,"updatedAt":i.completed_at or i.failed_at or i.started_at or i.created_at} for i in rows]}
 
-    Flow:
 
-        API
-          ↓
-        PostgreSQL
-          ↓
-        Incident Event
-          ↓
-        asyncio Queue
-          ↓
-        Background Worker
-    """
+@router.post("", status_code=202)
+async def create_incident(request: CreateIncidentRequest, http_request: Request, session: AsyncSession=Depends(get_db)):
+    start,end=parse_datetime(request.start_time),parse_datetime(request.end_time)
+    if start and not start.tzinfo:start=start.replace(tzinfo=timezone.utc)
+    if end and not end.tzinfo:end=end.replace(tzinfo=timezone.utc)
+    if start and end and start>=end:
+        raise HTTPException(422,"Investigation end time must follow start time.")
+    incident=await enqueue(session,incident_id=str(uuid4()),service=validated_service(request.service),
+        description=request.description,severity=request.severity,start_time=start,end_time=end,
+        metadata=request.metadata,actor=actor(http_request))
+    return {"incident_id":incident.incident_id,"status":"CREATED","stage":"QUEUED","message":"Incident durably queued."}
 
-    # Create incident event.
-    event = IncidentEvent.create(
-        service=validated_service(request.service),
-        description=request.description,
-        severity=request.severity,
-        start_time=request.start_time,
-        end_time=request.end_time,
-        metadata=request.metadata,
-    )
 
-    # Parse timestamps for PostgreSQL.
-    start_time = parse_datetime(
-        event.start_time
-    )
+@router.post("/upload",status_code=202)
+async def queue_uploaded_report(http_request: Request, service: str=Form(...),file: UploadFile=File(...),
+                               session: AsyncSession=Depends(get_db)):
+    """Asynchronous upload path. The old synchronous endpoint remains for compatibility."""
+    try:
+        text=await read_incident_report(file)
+        incident=await enqueue(session,incident_id=str(uuid4()),service=validated_service(service),
+            description=f"Investigation from uploaded report: {Path(file.filename).name[:255]}",
+            severity="unknown",start_time=None,end_time=None,metadata={"source":"user_uploaded_report","file_name":Path(file.filename).name[:255]},
+            actor=actor(http_request),report_text=text)
+        return {"incident_id":incident.incident_id,"status":"CREATED","stage":"QUEUED"}
+    finally:
+        await file.close()
 
-    end_time = parse_datetime(
-        event.end_time
-    )
 
-    # Persist initial incident state.
-    incident = await incident_store.create_incident(
-        incident_id=event.event_id,
-        service=event.service,
-        status="CREATED",
-        stage="CREATED",
-        severity=event.severity,
-        description=event.description,
-        start_time=start_time,
-        end_time=end_time,
-        created_at=parse_datetime(event.created_at),
-        metadata=event.metadata,
-    )
+@router.post("/{incident_id}/cancel")
+async def cancel_incident(incident_id: str,request: Request):
+    state=await JobStore().cancel(incident_id,actor(request))
+    if state=="missing":raise HTTPException(404,"Durable investigation not found.")
+    if state!="cancelled":raise HTTPException(409,"Investigation has already reached a terminal state.")
+    return {"incident_id":incident_id,"status":"CANCELLED"}
 
-    # Publish event to queue.
-    await event_queue.publish(
-        event.to_dict()
-    )
 
-    # Return immediately.
-    return {
-        "incident_id": incident.incident_id,
-        "status": incident.status,
-        "stage": incident.stage,
-        "message": (
-            "Incident created and queued "
-            "for investigation."
-        ),
-    }
+@router.get("/{incident_id}/audit")
+async def job_audit(incident_id: str,session: AsyncSession=Depends(get_db)):
+    if not await session.get(InvestigationJobDB,incident_id):
+        raise HTTPException(404,"Durable investigation not found.")
+    rows=(await session.execute(select(JobAuditDB).where(JobAuditDB.incident_id==incident_id)
+                               .order_by(JobAuditDB.created_at,JobAuditDB.event_id).limit(100))).scalars()
+    return {"events":[{"event":row.event,"actor":row.actor,"attempt":row.attempt,"created_at":row.created_at} for row in rows]}
 
 
 # =========================================================
@@ -373,7 +359,7 @@ async def create_incident(
     "/{incident_id}/status",
 )
 async def get_incident_status(
-    incident_id: str,
+    incident_id: str, session: AsyncSession=Depends(get_db),
 ):
     """
     Return lightweight incident lifecycle information.
@@ -396,11 +382,14 @@ async def get_incident_status(
             detail="Incident not found.",
         )
 
+    job=await session.get(InvestigationJobDB,incident_id)
     return {
         "incident_id": incident.incident_id,
         "service": incident.service,
         "status": incident.status,
         "stage": incident.stage,
+        "agent_progress": (job.progress or []) if job else snapshot(incident_id),
+        "job": {"state":job.state,"attempt":job.attempt} if job else None,
         "created_at": incident.created_at,
         "started_at": incident.started_at,
         "completed_at": incident.completed_at,

@@ -42,10 +42,10 @@
 #             )
 #         }
 
-from app.observability.local import LocalObservabilityProvider
+from app.observability.live_lab import RoutedObservabilityProvider
 
 
-provider = LocalObservabilityProvider()
+provider = RoutedObservabilityProvider()
 
 
 def get_recent_deployment(service: str) -> dict:

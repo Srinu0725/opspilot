@@ -1,3 +1,4 @@
+import { getDiagnosticReviews, submitDiagnosticReview, getJobAudit } from "./api";
 import { useState } from "react";
 import { Activity, ArrowDownRight, ArrowUpRight, AlertCircle, AlertTriangle, BookOpen, CalendarClock, CheckCircle2, ChevronRight, Clock3, Cpu, Database, FileText, GitCommitHorizontal, MemoryStick, Search, ShieldCheck, CircleDot, Layers, TerminalSquare, TrendingUp } from "lucide-react";
 import { METRICS, number, timestamp } from "./incidentData";
@@ -81,25 +82,85 @@ function Runbooks({ initial = [], service }) {
 function Findings({ data }) {
   return <article className="panel"><header className="panel-header"><div><h2>Investigation findings</h2><p>Recommendations and limitations</p></div></header>{data?<div className="findings"><h3><ShieldCheck size={17}/> Recommended next steps</h3><ol>{data.recommendations.map(s=><li key={s}>{s}</li>)}</ol><h3><AlertTriangle size={17}/> Missing evidence</h3><ul>{data.missing.map(s=><li key={s}>{s}</li>)}</ul>{!data.recommendations.length&&!data.missing.length&&<p>No additional findings reported.</p>}</div>:<div className="panel-empty">Run an investigation to see findings.</div>}</article>;
 }
-const tabs = ["Overview","Timeline","Logs","Runbooks","Findings"];
-export default function Dashboard({ data, telemetry, service, status, busy, error, onNew, onDemo, tab, setTab, onRefresh }) {
+const AGENT_LABELS={traces:"Trace agent",metrics:"Metrics agent",logs:"Logs agent",deployments:"Deployment agent",runbooks:"Runbook agent",rca:"Root cause agent",verification:"Verification",llm_review:"LLM reviewer",remediation:"Diagnostic recommendations"};
+function AgentWorkflow({data}){
+  const workflow=data?.workflow;
+  const refs=new Map((data?.evidenceCatalog??[]).map(e=>[e.id,e]));
+  if(!workflow)return <article className="panel"><div className="panel-empty"><Layers size={28}/><p>No agent trace available.</p><span>Run a new investigation to see the supervisor's completed execution trace.</span></div></article>;
+  return <div className="agent-workspace">
+    <article className="panel">
+      <header className="panel-header"><div><h2>Agent execution</h2><p>Completed investigation trace · independent collection runs in parallel</p></div><span className="badge">{number(workflow.elapsed_ms,"ms")}</span></header>
+      <div className="agent-trace-list">{(workflow.agents??[]).map((agent,i)=><div className="agent-trace-row" key={i}><div><strong>{AGENT_LABELS[agent.agent]??agent.agent}</strong><p>{agent.detail}</p></div><div className="agent-trace-meta"><span className={"badge "+(agent.status==="completed"?"success":["failed","timeout"].includes(agent.status)?"danger":["partial","fallback","no_data"].includes(agent.status)?"warning":"")}>{agent.status.replaceAll("_"," ")}</span><small>{number(agent.elapsed_ms,"ms")}</small></div></div>)}</div>
+      {workflow.review&&<p className="agent-review-note">Validated reviewer: {workflow.review.model} · {workflow.review.provider}</p>}
+    </article>
+    <article className="panel"><header className="panel-header"><div><h2>Competing hypotheses</h2><p>Evidence-supported ranking, not confirmed causes</p></div></header>
+      {data.hypotheses.length?<div className="hypothesis-stack">{data.hypotheses.map((h,i)=><div className="agent-hypothesis" key={h.id??i}><div className="agent-hypothesis-title"><h3>{h.hypothesis}</h3><span className={"badge "+(h.status==="supported"?"success":h.status==="contradicted"?"danger":"warning")}>{h.status??"unverified"}</span></div><p className="score-note">Evidence score {typeof h.confidence?.score==="number"?h.confidence.score.toFixed(2):"—"} · heuristic</p>
+      {(h.support_ids??[]).length>0&&<details><summary>Supporting evidence ({h.support_ids.length})</summary><ul>{h.support_ids.map(id=><li key={id}><code>{id}</code> {refs.get(id)?.observation??"Evidence unavailable"}</li>)}</ul></details>}
+      {(h.contradiction_ids??[]).length>0&&<details><summary>Contradicting evidence ({h.contradiction_ids.length})</summary><ul>{h.contradiction_ids.map(id=><li key={id}><code>{id}</code> {refs.get(id)?.observation??"Evidence unavailable"}</li>)}</ul></details>}
+      </div>)}</div>:<div className="panel-empty">No supported root cause hypothesis.</div>}
+    </article>
+    <article className="panel"><header className="panel-header"><div><h2>Diagnostic proposals</h2><p>Read-only recommendations · no execution permissions</p></div></header><div className="agent-trace-list">{data.proposedActions.map(action=><div className="agent-trace-row" key={action.id}><div><strong>{action.description}</strong><p>Proposed only</p></div><span className={"badge "+(action.risk==="operator_review"?"warning":"")}>{action.risk==="operator_review"?"Operator review":"Read-only"}</span></div>)}</div></article>
+  </div>;
+}
+
+function DiagnosticReviews({data,principal}){
+  const [token,setToken]=useState(""),[reason,setReason]=useState(""),[records,setRecords]=useState({}),[current,setCurrent]=useState(""),[message,setMessage]=useState(""),[pending,setPending]=useState(false),[loaded,setLoaded]=useState(false);
+  const actions=data?.proposedActions?.filter(a=>a.risk==="operator_review"&&a.execution_enabled===false)??[];
+  const selected=actions.find(a=>a.id===current);
+  async function load(){setPending(true);setMessage("");try{const result=await getDiagnosticReviews(data.id,token);setRecords(Object.fromEntries(result.reviews.map(r=>[r.action_id,r])));setLoaded(true);setMessage("Review records loaded.")}catch(e){setLoaded(false);setMessage(e.message)}finally{setPending(false)}}
+  async function decide(decision){if(!selected||!reason.trim())return;setPending(true);setMessage("");try{const record=await submitDiagnosticReview(data.id,selected.id,decision,reason.trim(),token);setRecords(old=>({...old,[record.action_id]:record}));setReason("");setMessage("Decision recorded. No command was executed.")}catch(e){setMessage(e.message)}finally{setPending(false)}}
+  if(principal&&principal.role!=="operator")return <article className="panel"><div className="panel-empty">Operator access required for diagnostic reviews.</div></article>;
+  if(!data?.id||!actions.length)return <article className="panel"><div className="panel-empty">No persisted diagnostic requiring operator review.</div></article>;
+  return <article className="panel review-panel"><header className="panel-header"><div><h2>Operator review</h2><p>Record a decision about a diagnostic proposal only. Approval does not execute it.</p></div></header>
+    {!principal&&<label className="review-field">Local review token<input type="password" autoComplete="off" value={token} onChange={e=>{setToken(e.target.value);setLoaded(false);setRecords({});setCurrent("");setReason("");setMessage("")}} placeholder="Server-configured token"/></label>}
+    <button className="secondary" disabled={pending||(!principal&&!token)} onClick={load}>Load review records</button>
+    {loaded&&<div className="review-actions">{actions.map(action=><div className="agent-trace-row" key={action.id}><div><strong>{action.description}</strong><p>{records[action.id]?"Recorded: "+records[action.id].decision+" — "+records[action.id].reason:"Awaiting operator review"}</p></div>{records[action.id]?<span className="badge">{records[action.id].decision}</span>:<button className="secondary" disabled={pending} onClick={()=>{setCurrent(action.id);setReason("")}}>Review</button>}</div>)}
+    {selected&&!records[current]&&<div className="review-form"><label className="review-field">Reason for decision<textarea value={reason} onChange={e=>setReason(e.target.value)} maxLength={500} placeholder="Explain your decision"/></label><div className="heading-actions"><button className="secondary" disabled={pending||!reason.trim()} onClick={()=>decide("rejected")}>Reject proposal</button><button className="primary" disabled={pending||!reason.trim()} onClick={()=>decide("approved")}>Approve proposal</button></div></div>}</div>}
+    {message&&<p role="status" className="agent-review-note">{message}</p>}
+  </article>;
+}
+function LiveAgentProgress({rows}){
+  return <article className="panel"><header className="panel-header"><div><h2>Agent progress</h2><p>Current server-reported status · refreshed during incident polling</p></div></header>
+    <div className="agent-trace-list">{rows.map(a=><div key={a.agent} className="agent-trace-row"><div><strong>{AGENT_LABELS[a.agent]??a.agent}</strong><p>{a.detail}</p></div><span className={"badge "+(a.status==="completed"?"success":["failed","timeout"].includes(a.status)?"danger":"warning")}>{a.status.replaceAll("_"," ")}</span></div>)}</div>
+  </article>;
+}
+function TraceContext({data}){
+  const traces=data?.traces??[];
+  return <article className="panel"><header className="panel-header"><div><h2>Trace summaries</h2><p>Slow-request and general Tempo samples · ingestion can lag; summaries are not proof of root cause</p></div><span className="badge">{traces.length} traces</span></header>
+    {traces.length?<div className="table-scroll"><table><thead><tr><th>Operation</th><th>Time</th><th>Duration</th><th>Trace ID</th></tr></thead><tbody>{traces.map(t=><tr key={t.trace_id}><td>{t.operation}</td><td>{timestamp(t.timestamp)}</td><td>{number(t.duration_ms,"ms")}</td><td><code>{t.trace_id}</code></td></tr>)}</tbody></table></div>:<div className="panel-empty">No trace summaries returned for this investigation.</div>}
+  </article>;
+}
+
+function JobAudit({id}){
+  const [events,setEvents]=useState([]),[error,setError]=useState(""),[loading,setLoading]=useState(false);
+  async function load(){setLoading(true);setError("");try{setEvents((await getJobAudit(id)).events)}catch(e){setError(e.message)}finally{setLoading(false)}}
+  return <article className="panel"><header className="panel-header"><div><h2>Investigation lifecycle</h2><p>Persisted job transitions and named actors</p></div><button className="secondary" disabled={!id||loading} onClick={load}>Load audit records</button></header>{error&&<p role="alert">{error}</p>}{events.map((e,i)=><div className="agent-trace-row" key={i}><strong>{e.event.replaceAll("_"," ")}</strong><span>{e.actor} · attempt {e.attempt} · {timestamp(e.created_at)}</span></div>)}</article>;
+}
+const tabs = ["Overview","Timeline","Logs","Runbooks","Findings","Agents","Traces","Reviews","Audit"];
+export default function Dashboard({ data, telemetry, service, status, busy, error, onNew, onDemo, onLab, principal, onCancel, tab, setTab, onRefresh }) {
   const latest = telemetry?.metrics?.at(-1)??{};
   const obs = data?.chart??telemetry?.metrics??[];
   const cards = data?.metrics??METRICS.map(m=>({...m,current:latest[m.key]??null}));
   const degraded=!!data?.anomalies.length && !data?.reportOnly;
   return <>
-    <div className="page-heading"><div><div className="breadcrumb"><span>Workspace</span><ChevronRight size={13}/><span>Overview</span></div><h1>Incident command center</h1><p>Correlate operational signals and investigate service failures.</p></div><div className="heading-actions"><button className="secondary" onClick={onRefresh} disabled={busy}><Activity size={16}/> Refresh</button><button className="primary" onClick={onNew} disabled={busy}><FileText size={17}/> New incident</button></div></div>
-    <div className="service-strip"><div><div className="service-symbol"><Layers size={20}/></div><div><strong>{service}</strong><span><span className="small-dot"/> {data?.reportOnly?"Report only · unverified":telemetry?.metrics?.length?"Local / simulated telemetry":"No independent telemetry available"}</span></div></div><div className="status-set">{data?.window.start&&<span className="badge"><CalendarClock size={14}/>{timestamp(data.window.start)} – {timestamp(data.window.end)}</span>}<span className={`badge ${degraded?"danger":busy||data?.reportOnly?"warning":data?"success":""}`}><CircleDot size={13}/>{busy?status?.stage?.replaceAll("_"," ").toLowerCase()||"investigating":data?.reportOnly?"Unverified report analysis":degraded?"Service degradation detected":data?"Investigation complete":"Ready to investigate"}</span></div></div>
+    <div className="page-heading"><div><div className="breadcrumb"><span>Workspace</span><ChevronRight size={13}/><span>Overview</span></div><h1>Incident command center</h1><p>Correlate operational signals and investigate service failures.</p></div><div className="heading-actions">{onLab&&<button className="secondary" onClick={onLab} disabled={busy}><Activity size={16}/> Investigate live lab</button>}<button className="secondary" onClick={onRefresh} disabled={busy}><Activity size={16}/> Refresh</button><button className="primary" onClick={onNew} disabled={busy||principal?.role==="viewer"}><FileText size={17}/> New incident</button></div></div>
+    <div className="service-strip"><div><div className="service-symbol"><Layers size={20}/></div><div><strong>{service}</strong><span><span className="small-dot"/> {data?.reportOnly?"Report only · unverified":(data?.telemetrySource??telemetry?.source)==="runtime_lab"?(data||telemetry?.metrics?.length?"Measured isolated-lab telemetry":"Lab telemetry unavailable"):telemetry?.metrics?.length?"Local / simulated telemetry":"No independent telemetry available"}</span></div></div><div className="status-set">{onCancel&&status?.incident_id&&["CREATED","INVESTIGATING"].includes(status.status)&&<button className="secondary small" onClick={onCancel}>Cancel investigation</button>}{status?.job&&<span className="badge">Attempt {status.job.attempt}</span>}{data?.window.start&&<span className="badge"><CalendarClock size={14}/>{timestamp(data.window.start)} – {timestamp(data.window.end)}</span>}<span className={`badge ${degraded?"danger":busy||data?.reportOnly?"warning":data?"success":""}`}><CircleDot size={13}/>{busy?status?.stage?.replaceAll("_"," ").toLowerCase()||"investigating":data?.reportOnly?"Unverified report analysis":degraded?"Service degradation detected":data?"Investigation complete":status?.status==="CANCELLED"?"Investigation cancelled":"Ready to investigate"}</span></div></div>
     {error&&<div className="error-banner" role="alert"><AlertTriangle size={18}/><span>{error}</span></div>}
     {busy&&<div className="progress-banner" role="status"><span className="spinner"/><div><strong>Investigation in progress</strong><p>{status?.stage?.replaceAll("_"," ")||"Submitting incident…"}</p></div></div>}
-    {!data&&!busy&&<div className="intro-banner"><div><h2>Start an investigation</h2><p>Upload a report or investigate the selected service. Metrics appear when available for the selected service.</p></div><button className="secondary" onClick={onDemo}>Run demo investigation <ArrowUpRight size={15}/></button></div>}
+    {!data&&!busy&&<div className="intro-banner"><div><h2>Start an investigation</h2><p>Upload a report or investigate the selected service. Metrics appear when available for the selected service.</p></div><button className="secondary" onClick={onDemo} disabled={principal?.role==="viewer"}>Run demo investigation <ArrowUpRight size={15}/></button></div>}
     <div className="metrics-grid">{cards.map(m=><MetricCard key={m.key} metric={m} observations={obs}/>)}</div>
-    {data?.reportOnly&&<div className="intro-banner"><div><h2>Independent telemetry unavailable</h2><p>Findings are based on supplied incident context, not confirmed production measurements. Connect telemetry to verify them.</p></div></div>}<nav className="tabs" aria-label="Investigation views">{tabs.map(t=><button key={t} className={tab===t?"selected":""} onClick={()=>setTab(t)} aria-current={tab===t?"page":undefined}>{t}{t==="Timeline"&&data?.timeline.length>0&&<span>{data.timeline.length}</span>}</button>)}</nav>
+    {data?.reportOnly&&<div className="intro-banner"><div><h2>Independent telemetry unavailable</h2><p>Findings are based on supplied incident context, not confirmed production measurements. Connect telemetry to verify them.</p></div></div>}<nav className="tabs" aria-label="Investigation views">{tabs.filter(t=>t!=="Traces"||data?.telemetrySource==="runtime_lab"||telemetry?.source==="runtime_lab").map(t=><button key={t} className={tab===t?"selected":""} onClick={()=>setTab(t)} aria-current={tab===t?"page":undefined}>{t}{t==="Timeline"&&data?.timeline.length>0&&<span>{data.timeline.length}</span>}</button>)}</nav>
     {tab==="Overview"&&<><div className="overview-grid"><article className="panel chart-panel"><header className="panel-header"><div className="panel-title"><span className="panel-icon"><TrendingUp size={18}/></span><div><h2>Latency progression</h2><p>API and database response times</p></div></div></header><LatencyChart observations={obs} deployment={data?.deployment} window={data?.window}/></article><Hypothesis data={data} onTab={setTab}/></div>{data&&<div className="overview-bottom"><Timeline events={data.timeline.slice(0,5)}/><Findings data={data}/></div>}</>}
     {tab==="Timeline"&&<Timeline events={data?.timeline??[]}/>}
     {tab==="Logs"&&<article className="panel"><header className="panel-header"><div><h2>Application logs</h2><p>Events collected during this investigation</p></div><span className="badge">{data?.logs.length??0} entries</span></header><div className="log-list">{data?.logs.length?data.logs.map((log,i)=><pre key={i}>{typeof log==="string"?log:JSON.stringify(log)}</pre>):<div className="panel-empty"><TerminalSquare size={28}/><p>No investigation logs yet.</p></div>}</div></article>}
     {tab==="Runbooks"&&<Runbooks key={service+":"+(data?.id??"none")} initial={data?.runbooks??[]} service={service}/>}
     {tab==="Findings"&&<Findings data={data}/>}
+    {tab==="Agents"&&(busy&&status?.agent_progress?.length?<LiveAgentProgress rows={status.agent_progress}/>:<AgentWorkflow data={data}/>)}
+    {busy&&tab!=="Agents"&&status?.agent_progress?.length>0&&<LiveAgentProgress rows={status.agent_progress}/>}
+    {tab==="Traces"&&<TraceContext data={data}/>}
+    {tab==="Reviews"&&<DiagnosticReviews key={data?.id??"none"} data={data} principal={principal}/>}
+    {tab==="Audit"&&<JobAudit key={data?.id??status?.incident_id??"none"} id={data?.id??status?.incident_id}/>}
+
     <footer className="dashboard-footer"><span>Read-only investigation · verify hypotheses before production changes</span><span>{data?.id?"Incident "+data.id.slice(0,8):"No incident selected"}</span></footer>
   </>;
 }

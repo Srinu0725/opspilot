@@ -1,0 +1,33 @@
+# Separate opt-in development lab. It does not manage the OpsPilot database.
+services:
+  lab:
+    build: ./telemetry/lab
+    environment:
+      LOKI_PUSH_URL: http://loki:3100/loki/api/v1/push
+      OTLP_TRACE_URL: http://tempo:4318/v1/traces
+    ports:
+      - "127.0.0.1:8015:8080"
+    depends_on:
+      - loki
+      - tempo
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    command: ["--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.retention.time=24h"]
+    volumes:
+      - ./telemetry/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "127.0.0.1:9095:9090"
+    depends_on:
+      - lab
+  loki:
+    image: grafana/loki:3.3.2
+    command: ["-config.file=/etc/loki/local-config.yaml"]
+    ports:
+      - "127.0.0.1:3105:3100"
+  tempo:
+    image: grafana/tempo:2.7.2
+    command: ["-config.file=/etc/tempo.yml"]
+    volumes:
+      - ./telemetry/tempo.yml:/etc/tempo.yml:ro
+    ports:
+      - "127.0.0.1:3205:3200"
