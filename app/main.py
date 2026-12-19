@@ -1,13 +1,15 @@
 
 import asyncio
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Depends, Request
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
 from app.api.routes.incidents import router as incidents_router
-from app.events.service import event_queue
-from app.events.worker import IncidentWorker
+from app.api.routes.reviews import router as reviews_router
+from app.observability.live_lab import lab_enabled
+from app.incidents.jobs import DurableWorker
+from app.security.access import require_access, configured
 from app.web_api import router as web_api_router
 
 
@@ -21,7 +23,8 @@ app = FastAPI(
         "Agentic AI platform for automated "
         "production incident investigation."
     ),
-    version="1.2.0",
+    version="1.3.0",
+    dependencies=[Depends(require_access)],
 )
 
 
@@ -55,6 +58,7 @@ app.add_middleware(
 # GET  /incidents/{incident_id}/status
 
 app.include_router(incidents_router)
+app.include_router(reviews_router)
 
 # Additional API features:
 # POST /api/investigate
@@ -70,7 +74,7 @@ app.include_router(web_api_router)
 # Background Incident Worker
 # ---------------------------------------------------------
 
-worker = IncidentWorker(event_queue)
+worker = DurableWorker()
 worker_task: asyncio.Task | None = None
 
 
@@ -85,8 +89,6 @@ async def start_worker():
 @app.on_event("shutdown")
 async def stop_worker():
     global worker_task
-
-    worker.stop()
 
     if worker_task is not None:
         worker_task.cancel()
@@ -110,4 +112,31 @@ async def health_check():
         "service": settings.app_name,
         "environment": settings.environment,
         "version": app.version,
+        "lab_enabled": lab_enabled(),
+        "auth_enabled": configured(),
     }
+
+
+@app.get("/ready", tags=["Health"])
+async def readiness():
+    """Check SQL connectivity and the current expected schema; not just liveness."""
+    from fastapi.responses import JSONResponse
+    from sqlalchemy import select
+    from app.db.models import IncidentDB, DiagnosticReviewDB, InvestigationJobDB, JobAuditDB
+    from app.db.session import AsyncSessionLocal
+    try:
+        async with asyncio.timeout(3):
+            async with AsyncSessionLocal() as session:
+                await session.execute(select(IncidentDB.incident_id).limit(1))
+                await session.execute(select(DiagnosticReviewDB.incident_id).limit(1))
+                await session.execute(select(InvestigationJobDB.incident_id).limit(1))
+                await session.execute(select(JobAuditDB.event_id).limit(1))
+        return {"status":"ready","database":"reachable","schema":"ready"}
+    except Exception:
+        return JSONResponse(status_code=503,content={"status":"not_ready","database_or_schema":"unavailable"})
+
+
+@app.get("/api/access/session")
+async def access_session(request: Request):
+    principal=request.state.principal
+    return {"name":principal.name,"role":principal.role,"secured":configured()}

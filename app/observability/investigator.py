@@ -1,15 +1,22 @@
 from datetime import timedelta
 import re
-from datetime import timedelta
+from time import perf_counter
+from app.investigation_agents.evidence_agents import MetricsAgent, LogsAgent, DeploymentAgent, TraceAgent
+from app.investigation_agents.investigation_state import AgentOutput, InvestigationState
+from app.investigation_agents.supervisor import InvestigationSupervisor
+from app.investigation_agents.hypothesis_agent import (
+    index_evidence, build_hypotheses, verify_candidates, review_enabled, review_hypotheses, remediation_plan,
+)
+from app.service_names import validate_service_name
 from app.observability.summary import InvestigationSummaryBuilder
-from app.observability.local import LocalObservabilityProvider
+from app.observability.live_lab import RoutedObservabilityProvider, LAB_SERVICE, window
 from app.observability.analyzer import MetricAnalyzer
 from app.observability.timeline import IncidentTimeline
 from app.observability.evidence import EvidenceCollector
 from app.observability.time_utils import parse_timestamp
 from app.observability.rca import RCAEngine
 from app.rag.retriever import search_runbook
-from app.observability.report_only import build_report_only_investigation
+from app.observability.report_only import build_report_only_investigation, _reported_service
 from app.observability.report import IncidentReportBuilder
 
 
@@ -34,7 +41,7 @@ class IncidentInvestigator:
         summary_builder=None,
         rca_engine=None,
     ):
-        self.provider = provider or LocalObservabilityProvider()
+        self.provider = provider or RoutedObservabilityProvider()
         self.analyzer = analyzer or MetricAnalyzer()
         self.summary_builder = (
             summary_builder
@@ -142,6 +149,7 @@ class IncidentInvestigator:
     start_time: str | None = None,
     end_time: str | None = None,
     incident_report: str | None = None,
+    progress=None,
 ) -> dict:
         """
         Investigate an incident using observability data and an optional
@@ -155,6 +163,7 @@ class IncidentInvestigator:
         observability evidence.
         """
 
+        service = validate_service_name(service)
         print(
             f"\n[INVESTIGATOR] Starting investigation "
             f"for service={service}"
@@ -163,9 +172,13 @@ class IncidentInvestigator:
         # 1. Preserve uploaded report context without treating it as verified.
         reported_incident_context = None
 
+        original_context = incident_report
+        mismatch = bool(incident_report and _reported_service(incident_report, service).casefold() != service.casefold())
+        if mismatch:
+            incident_report = None
         if incident_report and incident_report.strip():
             reported_incident_context = {
-                "source": "user_uploaded_report",
+                "source": "user_provided_context",
                 "content": incident_report[:10000],
                 "verified": False,
             }
@@ -193,52 +206,56 @@ class IncidentInvestigator:
                 "end": inferred_end,
             }
 
+        source = self.provider.source_for(service) if hasattr(self.provider,"source_for") else "custom_provider"
+        if source == "runtime_lab":
+            # Pin one interval for every parallel source and historical baseline.
+            start,end=window(start_time,end_time)
+            start_time,end_time=start.isoformat(),end.isoformat()
         print(
             f"[INVESTIGATOR] Investigation window: "
             f"{start_time or 'provider default'} to "
             f"{end_time or 'provider default'}"
         )
 
-        # 3. Collect metrics for the incident window.
-        # 1. Collect incident-window metrics.
-        metrics = self._run_stage(
-            "collect incident metrics",
-            self.provider.get_service_metrics,
-            service=service,
-            start_time=start_time,
-            end_time=end_time,
-        )
+        # Supervisor collects independent, service-scoped sources in parallel.
+        state = InvestigationState(service, start_time, end_time)
+        supervisor = InvestigationSupervisor(state, progress=progress)
+        empty_metrics = {"service": service, "metrics": []}
+        jobs = [
+            (MetricsAgent(self.provider, self.analyzer, self._get_baseline_metrics),
+             {"metrics": empty_metrics, "baseline": empty_metrics,
+              "analysis": {"service": service, "metrics": {}, "status": "no_data"}}),
+            (LogsAgent(self.provider), []),
+            (DeploymentAgent(self.provider), None),
+        ]
+        if hasattr(self.provider,"supports_traces") and self.provider.supports_traces(service):
+            jobs.append((TraceAgent(self.provider), []))
+        collected=supervisor.collect(jobs)
+        traces = collected.get("traces",[])
+        metrics = collected["metrics"]["metrics"]
+        baseline_metrics = collected["metrics"]["baseline"]
+        metric_analysis = collected["metrics"]["analysis"]
+        logs, deployment = collected["logs"], collected["deployments"]
+        has_metrics = bool(metrics.get("metrics"))
 
-        # 2. Collect historical baseline metrics.
-        baseline_metrics = self._run_stage(
-            "collect baseline metrics",
-            self._get_baseline_metrics,
-            service=service,
-            start_time=start_time,
-            end_time=end_time,
-        )
-         # 5. Analyze current metrics against the baseline.
-        metric_analysis = self.analyzer.analyze(
-            metrics_data=metrics,
-            baseline_data=baseline_metrics,
-        )
-
-        # 3. Collect incident-window logs.
-        logs = self._run_stage(
-            "search incident logs",
-            self.provider.search_logs,
-            service=service,
-            start_time=start_time,
-            end_time=end_time,
-        )
-
-
-
-
-        # 7. Retrieve recent deployment information.
-        deployment = self.provider.get_recent_deployment(
-            service=service
-        )
+        if not has_metrics and not logs and not deployment:
+            # Fail closed: report assertions cannot become independent evidence.
+            for name in ("runbooks", "rca", "verification", "llm_review"):
+                supervisor.skip(name, "No independent evidence; report-only analysis.")
+            result = build_report_only_investigation(
+                service=service, incident_report=original_context or "",
+                start_time=start_time, end_time=end_time,
+            )
+            actions = remediation_plan([])
+            supervisor.record("remediation", "completed", 0, "Read-only diagnostic proposal; execution disabled.", len(actions))
+            result["agent_workflow"] = supervisor.export()
+            result["evidence_catalog"] = []
+            result["proposed_actions"] = actions
+            result.update(telemetry_source=source, traces=traces)
+            result["final_report"].update(agent_workflow=result["agent_workflow"],
+                                          evidence_catalog=[], proposed_actions=actions,
+                                          telemetry_source=source, traces=traces)
+            return result
 
         # 8. Build an incident timeline from collected evidence.
         timeline_builder = IncidentTimeline()
@@ -271,10 +288,23 @@ class IncidentInvestigator:
             evidence_collector.add_deployment_evidence(deployment)
 
         # 10. Document missing evidence explicitly.
+        if metric_analysis.get("status") == "insufficient_baseline":
+            evidence_collector.add_missing_evidence(description="Independent historical baseline is unavailable; observed metrics cannot establish a baseline anomaly.")
+        for trace in state.traces:
+            if trace.status in ("failed", "timeout"):
+                evidence_collector.add_missing_evidence(description=f"{trace.agent} agent: {trace.detail}")
+        if not has_metrics:
+            evidence_collector.add_missing_evidence(description="Independent metric observations are unavailable in the requested window.")
+        if not logs:
+            evidence_collector.add_missing_evidence(description="Independent log events are unavailable in the requested window.")
+        if not deployment:
+            evidence_collector.add_missing_evidence(description="Deployment records are unavailable for this service.")
+        if mismatch:
+            evidence_collector.add_missing_evidence(description="The supplied report names another service; its claims were excluded.")
         evidence_collector.add_missing_evidence(
             description=(
                 "Database EXPLAIN ANALYZE execution plan "
-                "for the affected payment_lookup query "
+                "for the affected database query "
                 "is unavailable."
             )
         )
@@ -289,12 +319,14 @@ class IncidentInvestigator:
         evidence = evidence_collector.build()
 
         # 11. Retrieve relevant runbook context.
-        runbook_context = self._retrieve_runbook_context(
-            service=service,
-            metric_analysis=metric_analysis,
-            logs=logs,
-            deployment=deployment,
-        )
+        def retrieve():
+            result = self._retrieve_runbook_context(
+                service=service, metric_analysis=metric_analysis, logs=logs, deployment=deployment,
+            )
+            count = sum(len(item.get("results", [])) for item in result)
+            return AgentOutput(result, "completed" if count else "no_data",
+                               f"{count} distinct runbook sections; guidance is not incident evidence.", count)
+        runbook_context = supervisor.stage("runbooks", retrieve, [])
 
         # 12. Build the investigation summary.
         investigation_summary = self.summary_builder.build(
@@ -324,11 +356,43 @@ class IncidentInvestigator:
         }
 
         # 14. Perform root-cause analysis using collected evidence.
-        rca_analysis = self.rca_engine.analyze(
-            investigation_package
-        )
-
+        # Keep the old deterministic RCA package for backwards-compatible
+        # summaries, but replace its single-cause ranking with verified alternatives.
+        supervisor.mark_running("rca")
+        rca_started = perf_counter()
+        rca_analysis = self.rca_engine.analyze(investigation_package)
+        catalog = index_evidence(evidence)
+        candidates = build_hypotheses(catalog, metric_analysis, metrics.get("metrics", []), start_time)
+        supervisor.record("rca", "completed", round((perf_counter()-rca_started)*1000),
+                          "Generated competing hypotheses using measured signals.", len(candidates))
+        supervisor.mark_running("verification")
+        verify_started = perf_counter()
+        verified = verify_candidates(candidates, catalog)
+        supervisor.record("verification", "completed" if len(verified)==len(candidates) else "partial",
+                          round((perf_counter()-verify_started)*1000),
+                          "Validated evidence references and source diversity; ranked supported hypotheses, not confirmed causes.", len(verified))
+        candidates = verified
+        review = None
+        if review_enabled() and any(c["status"] in ("supported", "plausible") for c in candidates):
+            review = supervisor.stage("llm_review", lambda: review_hypotheses(candidates), None)
+            if review and review["preferred_id"]:
+                preferred = next(c for c in candidates if c["id"] == review["preferred_id"])
+                candidates = [preferred] + [c for c in candidates if c["id"] != preferred["id"]]
+        else:
+            supervisor.skip("llm_review", "Opt-in reviewer disabled or no evidence-supported candidates.")
+        supervisor.mark_running("remediation")
+        remediation_started = perf_counter()
+        actions = remediation_plan(candidates, review)
+        supervisor.record("remediation", "completed", round((perf_counter()-remediation_started)*1000), "Diagnostic proposals only; execution disabled.", len(actions))
+        rca_analysis["hypotheses"] = candidates
+        rca_analysis["recommendations"] = [item["description"] for item in actions]
+        rca_analysis["limitations"] = list(dict.fromkeys(rca_analysis.get("limitations", []) +
+            ["Evidence associations and heuristic scores do not establish causality."]))
         investigation_package["rca_analysis"] = rca_analysis
+        workflow = supervisor.export()
+        if review:
+            workflow["review"] = review
+        investigation_package.update(agent_workflow=workflow, evidence_catalog=catalog, proposed_actions=actions)
 
         # 15. Generate the final incident investigation report.
         final_report = self.report_builder.build(
@@ -341,6 +405,7 @@ class IncidentInvestigator:
                 reported_incident_context
             )
             final_report["runbook_guidance"] = runbook_context
+            final_report.update(agent_workflow=workflow, evidence_catalog=catalog, proposed_actions=actions, telemetry_source=source, traces=traces)
 
         # 16. Return the complete investigation result.
         result = {
@@ -361,6 +426,11 @@ class IncidentInvestigator:
             "reported_incident_context": reported_incident_context,
             "rca_analysis": rca_analysis,
             "final_report": final_report,
+            "telemetry_source": source,
+            "traces": traces,
+            "agent_workflow": workflow,
+            "evidence_catalog": catalog,
+            "proposed_actions": actions,
         }
 
         print(
@@ -505,11 +575,21 @@ class IncidentInvestigator:
             ):
                 anomalous_metrics.append(metric_name)
 
-        if anomalous_metrics:
-            queries.append(
-                f"{service} high latency "
-                "database latency error rate troubleshooting"
-            )
+        # Route guidance retrieval to the signals present instead of always
+        # asking a generic database-latency question.
+        types = {analyzed_metrics[m].get("metric_type") for m in anomalous_metrics}
+        if "database_latency" in types:
+            queries.append(f"{service} database latency slow query troubleshooting")
+        if "cpu" in types or (analyzed_metrics.get("cpu_percent", {}).get("current") or 0) >= 85:
+            queries.append(f"{service} CPU saturation throttling CPU profiling")
+        if "memory" in types or (analyzed_metrics.get("memory_percent", {}).get("current") or 0) >= 90:
+            queries.append(f"{service} memory pressure garbage collection OOM")
+        if any("pool exhausted" in line.lower() or "pool timeout" in line.lower() or "checkout timeout" in line.lower() for line in logs):
+            queries.append(f"{service} connection pool saturation checkout timeouts")
+        if any("upstream timeout" in line.lower() or "downstream timeout" in line.lower() or "dependency unavailable" in line.lower() for line in logs):
+            queries.append(f"{service} downstream dependency failure tracing timeout")
+        if anomalous_metrics and not queries:
+            queries.append(f"{service} API latency error rate troubleshooting")
 
         # 2. Identify slow database queries from logs.
         query_names = []
@@ -559,8 +639,9 @@ class IncidentInvestigator:
         # 5. Execute RAG searches and deduplicate results globally.
         runbook_context = []
         best_results = {}
+        failed_queries = 0
 
-        for query in queries:
+        for query in queries[:4]:
             print(
                 "[INVESTIGATOR] Runbook query: "
                 f"{query}"
@@ -575,8 +656,9 @@ class IncidentInvestigator:
             except Exception as exc:
                 print(
                     "[INVESTIGATOR] Runbook retrieval failed: "
-                    f"{exc}"
+                    f"{type(exc).__name__}"
                 )
+                failed_queries += 1
                 continue
 
             if not results:
@@ -667,5 +749,7 @@ class IncidentInvestigator:
             if entry["results"]
         ]
 
-        # 7. Return the same structure expected by downstream components.
+        # Distinguish unavailable retrieval from a successful empty search.
+        if failed_queries == len(queries[:4]):
+            raise RuntimeError("All runbook retrieval attempts failed.")
         return runbook_context

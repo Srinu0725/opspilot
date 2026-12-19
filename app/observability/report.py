@@ -186,7 +186,11 @@ class IncidentReportBuilder:
                 f"{anomaly_count} anomalous metrics."
             )
 
-        return "No significant anomaly was detected."
+        if error_logs:
+            return f"{len(error_logs)} error log events detected; metric evidence is insufficient to establish impact."
+        if metric_analysis.get("status") in ("no_data", "insufficient_baseline"):
+            return "Insufficient independent metric or baseline evidence to determine service health."
+        return "No significant anomaly was detected in the available metric comparison."
 
     @staticmethod
     def _build_impact(
